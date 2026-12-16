@@ -2,19 +2,26 @@
 import streamlit as st
 import tensorflow as tf
 import numpy as np
-import json
-import csv
-from pathlib import Path
+import pandas as pd
 from PIL import Image
+from pathlib import Path
 
 # ==========================================
-# KONFIGURASI
+# KONFIGURASI APLIKASI
 # ==========================================
 
-BASE_DIR = Path(__file__).parent
-MODEL_PATH = BASE_DIR / "models" / "mobilenetv3_finetuned_best.keras"
+st.set_page_config(
+    page_title="Identifikasi Mata Uang ASEAN",
+    page_icon="💵",
+    layout="wide"
+)
 
-COUNTRY_NAMES = [
+MODEL_PATH = "models/mobilenetv3_finetuned_best.keras"
+METADATA_PATH = "metadata_dataset.csv"
+
+IMG_SIZE = (224, 224)
+
+COUNTRY_LABELS = [
     "Brunei",
     "Cambodia",
     "Indonesia",
@@ -27,76 +34,76 @@ COUNTRY_NAMES = [
     "Vietnam"
 ]
 
-IMAGE_SIZE = (224, 224)
+# ==========================================
+# CSS TAMPILAN
+# ==========================================
 
-st.set_page_config(
-    page_title="Klasifikasi Mata Uang ASEAN",
-    page_icon="💵",
-    layout="centered"
-)
+st.markdown("""
+<style>
+.nominal-box {
+    font-size: 30px;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    margin-top: 5px;
+    margin-bottom: 15px;
+}
+
+.result-label {
+    font-size: 16px;
+    color: #b8b8b8;
+    margin-bottom: 5px;
+}
+
+</style>
+""", unsafe_allow_html=True)
 
 
 # ==========================================
-# MEMUAT MODEL
+# LOAD MODEL
 # ==========================================
 
 @st.cache_resource
 def load_model():
-    return tf.keras.models.load_model(
+    model = tf.keras.models.load_model(
         MODEL_PATH,
         compile=False
     )
+    return model
 
 
 # ==========================================
-# MEMUAT LABEL NOMINAL
+# LOAD LABEL NOMINAL
 # ==========================================
 
+@st.cache_data
 def load_nominal_labels():
 
-    # Pilihan pertama: JSON
-    json_path = BASE_DIR / "nominal_labels.json"
+    metadata_file = Path(METADATA_PATH)
 
-    if json_path.exists():
-        with open(json_path, "r", encoding="utf-8") as f:
-            labels = json.load(f)
+    if not metadata_file.exists():
+        return None
 
-        if len(labels) == 89:
-            return labels
+    df = pd.read_csv(metadata_file)
 
-    # Pilihan kedua: CSV metadata dari dataset
-    csv_path = BASE_DIR / "metadata_dataset.csv"
+    required_columns = ["label_nominal", "kelas"]
 
-    if csv_path.exists():
+    for col in required_columns:
+        if col not in df.columns:
+            raise ValueError(
+                f"Kolom '{col}' tidak ditemukan pada metadata."
+            )
 
-        mapping = {}
+    nominal_df = (
+        df[["label_nominal", "kelas"]]
+        .drop_duplicates()
+        .sort_values("label_nominal")
+        .reset_index(drop=True)
+    )
 
-        with open(
-            csv_path,
-            "r",
-            encoding="utf-8-sig",
-            newline=""
-        ) as f:
-
-            reader = csv.DictReader(f)
-
-            for row in reader:
-                label = int(row["label_nominal"])
-                nama = row["kelas"]
-
-                if label not in mapping:
-                    mapping[label] = nama
-
-        if len(mapping) == 89:
-            return [
-                mapping[i] for i in range(89)
-            ]
-
-    # Fallback jika metadata belum tersedia
-    return [
-        f"Kelas nominal ke-{i}"
-        for i in range(89)
-    ]
+    return nominal_df["kelas"].astype(str).tolist()
 
 
 # ==========================================
@@ -108,8 +115,8 @@ def preprocess_image(image):
     image = image.convert("RGB")
 
     image = image.resize(
-        IMAGE_SIZE,
-        resample=Image.Resampling.BILINEAR
+        IMG_SIZE,
+        Image.Resampling.BILINEAR
     )
 
     image_array = np.array(
@@ -126,121 +133,129 @@ def preprocess_image(image):
 
 
 # ==========================================
-# MEMBACA DUA OUTPUT MODEL
+# PREDIKSI MODEL
 # ==========================================
 
-def get_predictions(raw_prediction, model):
+def predict_image(model, image_array):
 
-    if isinstance(raw_prediction, dict):
+    predictions = model.predict(
+        image_array,
+        verbose=0
+    )
 
-        keys = list(raw_prediction.keys())
+    # Model memiliki dua output:
+    # Output pertama = negara
+    # Output kedua = nominal
 
-        country_key = next(
-            (
-                k for k in keys
-                if "country" in k.lower()
-                or "negara" in k.lower()
-            ),
-            None
-        )
+    if isinstance(predictions, (list, tuple)):
 
-        nominal_key = next(
-            (
-                k for k in keys
-                if "denomination" in k.lower()
-                or "nominal" in k.lower()
-            ),
-            None
-        )
-
-        # Jika nama output tidak dikenali,
-        # gunakan urutan output model.
-        if country_key is None or nominal_key is None:
-
-            output_names = list(model.output_names)
-
-            if len(output_names) == 2:
-                country_key = output_names[0]
-                nominal_key = output_names[1]
-
-        if (
-            country_key not in raw_prediction
-            or nominal_key not in raw_prediction
-        ):
+        if len(predictions) != 2:
             raise ValueError(
-                "Tidak dapat menemukan kedua output model."
+                "Model harus menghasilkan dua output."
             )
 
-        country_probs = raw_prediction[country_key]
-        nominal_probs = raw_prediction[nominal_key]
+        country_prediction = predictions[0]
+        nominal_prediction = predictions[1]
 
-    elif isinstance(raw_prediction, (list, tuple)):
+    elif isinstance(predictions, dict):
 
-        if len(raw_prediction) != 2:
+        output_names = model.output_names
+
+        if len(output_names) != 2:
             raise ValueError(
-                f"Model menghasilkan {len(raw_prediction)} output, "
-                "seharusnya 2 output."
+                "Nama output model tidak sesuai."
             )
 
-        # Mengikuti urutan pada notebook Colab
-        country_probs = raw_prediction[0]
-        nominal_probs = raw_prediction[1]
+        country_prediction = predictions[output_names[0]]
+        nominal_prediction = predictions[output_names[1]]
 
     else:
         raise ValueError(
             "Format output model tidak dikenali."
         )
 
-    country_probs = np.asarray(country_probs)
-    nominal_probs = np.asarray(nominal_probs)
+    country_prediction = np.asarray(
+        country_prediction
+    ).reshape(-1)
 
-    # Mengambil hasil untuk satu gambar
-    country_probs = country_probs.reshape(-1, 10)[0]
-    nominal_probs = nominal_probs.reshape(-1, 89)[0]
+    nominal_prediction = np.asarray(
+        nominal_prediction
+    ).reshape(-1)
 
-    return country_probs, nominal_probs
+    return country_prediction, nominal_prediction
 
 
 # ==========================================
-# TAMPILAN APLIKASI
+# TAMPILAN DETAIL TOP 5
 # ==========================================
 
-st.title("💵 Klasifikasi Mata Uang ASEAN")
+def show_top_predictions(title, probabilities, labels):
+
+    st.subheader(title)
+
+    top_indices = np.argsort(
+        probabilities
+    )[::-1][:5]
+
+    for index in top_indices:
+
+        confidence = float(
+            probabilities[index] * 100
+        )
+
+        st.write(
+            f"**{labels[index]} — {confidence:.2f}%**"
+        )
+
+        st.progress(
+            min(max(confidence / 100, 0.0), 1.0)
+        )
+
+
+# ==========================================
+# JUDUL APLIKASI
+# ==========================================
+
+st.title("💵 Identifikasi Mata Uang ASEAN")
 
 st.write(
-    "Unggah gambar uang untuk mengetahui "
-    "negara asal dan nominal mata uang."
+    "Unggah gambar uang untuk mengidentifikasi "
+    "negara asal dan nominal mata uang menggunakan "
+    "model MobileNetV3Large."
 )
 
 st.divider()
 
-if not MODEL_PATH.exists():
 
-    st.error(
-        "File model tidak ditemukan. "
-        "Periksa folder models."
-    )
-
-    st.stop()
-
+# ==========================================
+# UPLOAD GAMBAR
+# ==========================================
 
 uploaded_file = st.file_uploader(
-    "Upload gambar mata uang",
-    type=["jpg", "jpeg", "png", "webp"]
+    "Upload gambar uang",
+    type=["jpg", "jpeg", "png"]
 )
 
 
 if uploaded_file is not None:
 
-    try:
+    image = Image.open(uploaded_file)
 
-        image = Image.open(uploaded_file)
+    col1, col2 = st.columns([1, 1])
+
+    with col1:
+
+        st.subheader("Gambar yang Diunggah")
 
         st.image(
             image,
-            caption="Gambar mata uang yang diunggah",
+            caption="Gambar mata uang",
             use_container_width=True
         )
+
+    with col2:
+
+        st.subheader("Proses Identifikasi")
 
         if st.button(
             "Identifikasi Mata Uang",
@@ -248,24 +263,41 @@ if uploaded_file is not None:
             use_container_width=True
         ):
 
-            with st.spinner("Sedang melakukan klasifikasi..."):
+            try:
 
+                # Load model dan label
                 model = load_model()
+                nominal_labels = load_nominal_labels()
 
-                input_image = preprocess_image(image)
+                if nominal_labels is None:
+                    st.error(
+                        "File metadata_dataset.csv tidak ditemukan. "
+                        "Masukkan file tersebut ke folder utama repository."
+                    )
+                    st.stop()
 
-                raw_prediction = model.predict(
-                    input_image,
-                    verbose=0
+                # Preprocessing
+                image_array = preprocess_image(image)
+
+                # Prediksi
+                country_probs, nominal_probs = predict_image(
+                    model,
+                    image_array
                 )
 
-                # Mengambil kedua hasil prediksi
-                country_probs, nominal_probs = get_predictions(
-                    raw_prediction,
-                    model
-                )
+                # Validasi jumlah kelas
+                if len(country_probs) != len(COUNTRY_LABELS):
+                    raise ValueError(
+                        "Jumlah output negara tidak sesuai dengan label."
+                    )
 
-                # Mengambil indeks probabilitas tertinggi
+                if len(nominal_probs) != len(nominal_labels):
+                    raise ValueError(
+                        "Jumlah output nominal tidak sesuai dengan "
+                        "jumlah kelas pada metadata_dataset.csv."
+                    )
+
+                # Ambil hasil prediksi tertinggi
                 country_index = int(
                     np.argmax(country_probs)
                 )
@@ -274,110 +306,95 @@ if uploaded_file is not None:
                     np.argmax(nominal_probs)
                 )
 
-                # Mengambil nama kelas nominal
-                nominal_names = load_nominal_labels()
+                country_pred = COUNTRY_LABELS[country_index]
+                nominal_pred = nominal_labels[nominal_index]
 
-                country_result = COUNTRY_NAMES[country_index]
-
-                nominal_result = nominal_names[nominal_index]
-
-                country_confidence = float(
+                country_conf = float(
                     country_probs[country_index] * 100
                 )
 
-                nominal_confidence = float(
+                nominal_conf = float(
                     nominal_probs[nominal_index] * 100
                 )
 
-            # ==================================
-            # HASIL KLASIFIKASI
-            # ==================================
+                st.success("Identifikasi selesai!")
 
-            st.success("Identifikasi selesai!")
+                st.divider()
 
-            st.subheader("Hasil Identifikasi")
+                # ==================================
+                # HASIL IDENTIFIKASI
+                # ==================================
 
-            col1, col2 = st.columns(2)
+                st.header("Hasil Identifikasi")
 
-            with col1:
+                result_col1, result_col2 = st.columns(2)
 
-                st.metric(
-                    "Negara Asal",
-                    country_result
+                with result_col1:
+
+                    st.markdown(
+                        '<div class="result-label">Negara Asal</div>',
+                        unsafe_allow_html=True
+                    )
+
+                    st.markdown(f"## {country_pred}")
+
+                    st.markdown(
+                        '<div class="result-label">Keyakinan Negara</div>',
+                        unsafe_allow_html=True
+                    )
+
+                    st.markdown(
+                        f"### {country_conf:.2f}%"
+                    )
+
+                with result_col2:
+
+                    st.markdown(
+                        '<div class="result-label">Nominal Mata Uang</div>',
+                        unsafe_allow_html=True
+                    )
+
+                    st.markdown(
+                        f'<div class="nominal-box">{nominal_pred}</div>',
+                        unsafe_allow_html=True
+                    )
+
+                    st.markdown(
+                        '<div class="result-label">Keyakinan Nominal</div>',
+                        unsafe_allow_html=True
+                    )
+
+                    st.markdown(
+                        f"### {nominal_conf:.2f}%"
+                    )
+
+                st.divider()
+
+                # ==================================
+                # DETAIL PREDIKSI
+                # ==================================
+
+                detail_col1, detail_col2 = st.columns(2)
+
+                with detail_col1:
+
+                    show_top_predictions(
+                        "Detail Prediksi Negara",
+                        country_probs,
+                        COUNTRY_LABELS
+                    )
+
+                with detail_col2:
+
+                    show_top_predictions(
+                        "Detail Prediksi Nominal",
+                        nominal_probs,
+                        nominal_labels
+                    )
+
+            except Exception as e:
+
+                st.error(
+                    f"Terjadi kesalahan saat identifikasi: {e}"
                 )
 
-                st.metric(
-                    "Keyakinan Negara",
-                    f"{country_confidence:.2f}%"
-                )
-
-            with col2:
-
-                st.metric(
-                    "Nominal Mata Uang",
-                    nominal_result
-                )
-
-                st.metric(
-                    "Keyakinan Nominal",
-                    f"{nominal_confidence:.2f}%"
-                )
-
-            st.divider()
-
-            # ==================================
-            # TOP 5 PREDIKSI NEGARA
-            # ==================================
-
-            st.subheader("Detail Prediksi Negara")
-
-            top_country = np.argsort(
-                country_probs
-            )[::-1][:5]
-
-            for idx in top_country:
-
-                score = float(country_probs[idx])
-
-                st.write(
-                    f"{COUNTRY_NAMES[idx]} — {score * 100:.2f}%"
-                )
-
-                st.progress(
-                    min(max(score, 0), 1)
-                )
-
-            # ==================================
-            # TOP 5 PREDIKSI NOMINAL
-            # ==================================
-
-            st.divider()
-
-            st.subheader("Detail Prediksi Nominal")
-
-            top_nominal = np.argsort(
-                nominal_probs
-            )[::-1][:5]
-
-            for idx in top_nominal:
-
-                score = float(nominal_probs[idx])
-
-                st.write(
-                    f"{nominal_names[idx]} — {score * 100:.2f}%"
-                )
-
-                st.progress(
-                    min(max(score, 0), 1)
-                )
-
-            st.caption(
-                "Hasil klasifikasi merupakan prediksi model "
-                "berdasarkan gambar yang diunggah."
-            )
-
-    except Exception as e:
-
-        st.error(
-            f"Terjadi kesalahan saat klasifikasi: {e}"
-        )
